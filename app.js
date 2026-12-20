@@ -9,6 +9,7 @@ const categories=[
   {id:"worlds",name:"故事世界",icon:"✧",desc:"角色與虛構情節"},
   {id:"relationship",name:"收藏室",icon:"♡",desc:"相處與理解"},
   {id:"studio",name:"創作閣樓",icon:"✎",desc:"自由創作"},
+  {id:"assessments",name:"占卜與測驗",icon:"✳",desc:"歷次結果、命盤及原文索引"},
   {id:"archive",name:"原文檔案館",icon:"▥",desc:"完整聊天窗口、主線及其他版本"},
   {id:"all",name:"時間長廊",icon:"◷",desc:"所有記憶與資料"},
   {id:"core",name:"核心與守則",icon:"⚿",desc:"當前理解、索引及守則"}
@@ -17,7 +18,7 @@ let access=null,refreshToken=null,files=[],view="home",generation=0,loading=fals
 let archive=[],archivePage=0,archiveClass="all",readerSerial=0,archiveError="";
 const archiveNames={all:"所有分類",hugo:"Hugo 與延續",personal:"Lei 與關係",worlds:"平行故事",studio:"工作與專案",life:"生活與其他","archive-only":"僅存檔"};
 const node=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;};
-const group=p=>p.startsWith("collection")?"relationship":p.includes("/")?(p.split("/")[0]==="index"?"core":p.split("/")[0]):"core";
+const group=p=>p.startsWith("memories/assessments/")?"assessments":p.startsWith("collection")?"relationship":p.includes("/")?(p.split("/")[0]==="index"?"core":p.split("/")[0]):"core";
 const category=p=>categories.find(x=>x.id===group(p))?.name||"其他";
 function name(f){return f.title||f.path.split("/").pop().replace(/\.md$|\.txt$/g,"");}
 function date(f){return f.path.match(/\d{4}-\d{2}-\d{2}/)?.[0]||"";}
@@ -42,7 +43,27 @@ async function api(action,args={},retried=false){
 function empty(el,text){el.replaceChildren(node("div","empty",text));}
 function row(f){const b=node("button","file");const left=node("div");left.append(node("strong","",name(f)),node("small","",[category(f.path),date(f)].filter(Boolean).join(" · ")));b.append(left,node("span","arrow","→"));b.onclick=()=>openFile(f);return b;}
 function renderNav(){const n=$("nav");n.replaceChildren();for(const c of categories){const b=node("button","navbtn"+(view===c.id?" active":""));b.append(node("span","glyph",c.icon),node("span","",c.name));b.onclick=()=>navigate(c.id);n.append(b);}}
-function navigate(id){view=id;archivePage=0;$("search").value="";document.querySelector(".sidebar").classList.remove("open");render();}
+function navigate(id){view=id;archivePage=0;$("search").value="";$("search").placeholder=id==="assessments"?"搜尋測驗、命盤、日期或結果…":"搜尋記憶及原文標題…";document.querySelector(".sidebar").classList.remove("open");render();}
+function assessmentMatches(q){
+ const hits=[];
+ for(const f of files.filter(x=>group(x.path)==="assessments"&&x.text)){
+  let topic="",block=null;
+  const add=()=>{if(!block)return;const s=[block.topic,block.title,...block.lines].join(" ").toLocaleLowerCase();if(s.includes(q)){const match=block.lines.map(l=>l.match(/^來源：(collection\/archive\/[a-z0-9-]+\/(?:main|versions)-\d+\.txt)#([a-z0-9-]+)$/i)).find(Boolean);if(match)hits.push({...block,path:match[1],anchor:match[2]});}};
+  for(const line of f.text.split("\n")){
+   if(line.startsWith("## ")){add();topic=line.slice(3);block=f.path.endsWith("00-results.md")?{topic,title:topic,lines:[]}:null;}
+   else if(line.startsWith("### ")){add();block={topic,title:line.slice(4),lines:[]};}
+   else if(block)block.lines.push(line);
+  }add();
+ }
+ return hits;
+}
+function showAssessmentSearch(q){
+ const hits=assessmentMatches(q),host=$("files");host.replaceChildren();$("list-title").textContent="占卜與測驗 · 搜尋";$("list-count").textContent=hits.length+" 筆原文線索"+(loading?" · 索引載入中":"");
+ for(const hit of hits.slice(0,100)){const b=node("button","file"),left=node("div");const desc=hit.lines.find(l=>l.startsWith("原文關鍵詞片段："))||hit.lines.find(l=>l&&!l.startsWith("來源："))||"";left.append(node("strong","",hit.topic+" · "+hit.title),node("small","",desc.slice(0,150)));b.append(left,node("span","arrow","→"));b.onclick=()=>openSource(hit.path,hit.anchor);host.append(b);}
+ if(hits.length>100)host.append(node("p","archive-hint","顯示前 100 筆，請以更精確的詞縮小範圍。"));
+ if(!hits.length)empty(host,loading?"正在載入索引…":"沒有符合的線索。試試測驗名稱、日期或關鍵字。");
+ $("archive-list").hidden=true;$("archive-list").replaceChildren();
+}
 function render(){
  const q=$("search").value.trim().toLocaleLowerCase();const home=view==="home"&&!q;
  $("home").hidden=!home;$("listing").hidden=home;renderNav();
@@ -53,6 +74,7 @@ function render(){
  const recent=sorted().filter(f=>date(f)).slice(0,5);$("recent-files").replaceChildren(...recent.map(row));if(!recent.length)empty($("recent-files"),"尚無日期化紀錄");
  const latest=sorted().find(f=>group(f.path)==="diary");$("latest").disabled=!latest;$("latest").onclick=()=>latest&&openFile(latest);
  if(!home){
+  if(view==="assessments"&&q){showAssessmentSearch(q);return;}
   const subset=sorted().filter(f=>q?([f.path,name(f),f.text||""].join(" ").toLocaleLowerCase().includes(q)):view==="all"||group(f.path)===view);
   $("list-title").textContent=q?"搜尋結果":categories.find(c=>c.id===view)?.name||"全部";
   $("list-count").textContent=subset.length+" 份"+(q&&loading?" · 全文載入中":"")+(q&&readFailures?" · 部分全文未載入":"");
