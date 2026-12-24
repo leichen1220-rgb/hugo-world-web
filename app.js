@@ -16,6 +16,49 @@ const categories=[
 ];
 let access=null,refreshToken=null,files=[],view="home",generation=0,loading=false,readFailures=0,refreshing=null;
 let archive=[],archivePage=0,archiveClass="all",readerSerial=0,archiveError="";
+const SESSION_KEY="hugo-world:remember-session:v1",SESSION_MS=24*60*60*1000;
+let deadline=0,rememberId=null,authEpoch=0,expiryTimer=null;
+function savedSession(){
+ try{const v=JSON.parse(localStorage.getItem(SESSION_KEY)||"null");return v&&typeof v.id==="string"&&typeof v.token==="string"&&typeof v.expires==="number"&&Number.isFinite(v.expires)?v:null;}catch{return null;}
+}
+function removeSaved(id){try{const s=savedSession();if(!id||s?.id===id)localStorage.removeItem(SESSION_KEY);}catch{}}
+function saveRemembered(){
+ if(!rememberId||!refreshToken)return false;
+ try{localStorage.setItem(SESSION_KEY,JSON.stringify({id:rememberId,token:refreshToken,expires:deadline}));return true;}catch{return false;}
+}
+function armExpiry(){clearTimeout(expiryTimer);if(deadline)expiryTimer=setTimeout(checkExpiry,Math.max(0,deadline-Date.now()));}
+function checkExpiry(){
+ if(deadline&&Date.now()>=deadline){const token=access;lockPage("登入已滿 24 小時，請重新登入。");if(token)revoke(token);return false;}
+ return true;
+}
+function revoke(token){
+ // Local scope only; never sign out other devices. Local state is already cleared.
+ return fetch(BASE+"/auth/v1/logout?scope=local",{method:"POST",headers:{apikey:KEY,authorization:"Bearer "+token},cache:"no-store"}).catch(()=>{});
+}
+function lockPage(message="",remove=true){
+ const id=rememberId;if(remove&&id)removeSaved(id);
+ authEpoch++;generation++;readerSerial++;clearTimeout(expiryTimer);expiryTimer=null;deadline=0;rememberId=null;access=null;refreshToken=null;refreshing=null;files=[];archive=[];archivePage=0;archiveClass="all";archiveError="";loading=false;readFailures=0;
+ $("archive-list").replaceChildren();$("files").replaceChildren();$("doc-nav").replaceChildren();view="home";$("world").hidden=true;$("login").hidden=false;$("reader").close();$("doc").replaceChildren();$("doc-path").textContent="";$("doc-category").textContent="";$("activity").replaceChildren();$("search").value="";$("refresh").disabled=false;$("password").value="";$("login-error").textContent=message;setNotice("");render();
+}
+function showWorld(){if(!checkExpiry())return;$("login").hidden=true;$("world").hidden=false;$("login-error").textContent="";render();return load();}
+async function withSessionLock(fn){return navigator.locks?.request?navigator.locks.request(SESSION_KEY,fn):fn();}
+async function restoreRemembered(){
+ const saved=savedSession();
+ if(!saved)return;
+ if(saved.expires<=Date.now()||saved.expires>Date.now()+SESSION_MS){removeSaved(saved.id);$("login-error").textContent="登入已滿 24 小時，請重新登入。";return;}
+ rememberId=saved.id;deadline=saved.expires;refreshToken=saved.token;$("remember-login").checked=true;$("login-submit").disabled=true;$("login-error").textContent="正在恢復登入…";armExpiry();
+ try{await refreshSession();if(access&&checkExpiry())await showWorld();}
+ catch(e){if(access)return; if(rememberId)lockPage(e.message,false);else $("login-error").textContent=e.message;}
+ finally{$("login-submit").disabled=false;}
+}
+window.addEventListener("storage",e=>{
+ if(e.key!==SESSION_KEY||!rememberId)return;
+ const s=savedSession();
+ if(!s||s.id!==rememberId||s.expires!==deadline){lockPage("此裝置的登入狀態已變更，請重新登入。",false);}
+ else refreshToken=s.token;
+});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)checkExpiry();});
+window.addEventListener("pageshow",checkExpiry);
 const archiveNames={all:"所有分類",hugo:"Hugo 與延續",personal:"Lei 與關係",worlds:"平行故事",studio:"工作與專案",life:"生活與其他","archive-only":"僅存檔"};
 const node=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;};
 const group=p=>p.startsWith("memories/assessments/")?"assessments":p.startsWith("collection")?"relationship":p.includes("/")?(p.split("/")[0]==="index"?"core":p.split("/")[0]):"core";
@@ -24,19 +67,40 @@ function name(f){return f.title||f.path.split("/").pop().replace(/\.md$|\.txt$/g
 function date(f){return f.path.match(/\d{4}-\d{2}-\d{2}/)?.[0]||"";}
 const sorted=()=>[...files].sort((a,b)=>date(b).localeCompare(date(a))||a.path.localeCompare(b.path,"zh-Hant"));
 function setNotice(s){$("error").textContent=s;}
-async function auth(grant,body){
+async function requestAuth(grant,body){
  const r=await fetch(BASE+"/auth/v1/token?grant_type="+grant,{method:"POST",headers:{apikey:KEY,"Content-Type":"application/json"},body:JSON.stringify(body),cache:"no-store"});
- if(!r.ok)throw Error("登入失敗或已過期，請確認帳號密碼。");
- const s=await r.json();access=s.access_token;refreshToken=s.refresh_token;
+ if(!r.ok){const e=Error(grant==="password"?"登入失敗，請確認帳號密碼。":"登入授權已失效，請重新登入。");e.invalid=r.status===400||r.status===401||r.status===403;throw e;}
+ const s=await r.json();if(!s.access_token||!s.refresh_token)throw Error("無法取得登入授權。");return s;
+}
+async function refreshSession(){
+ if(!checkExpiry())throw Error("登入已逾時");
+ if(refreshing)return refreshing;
+ const epoch=authEpoch,id=rememberId;
+ const task=withSessionLock(async()=>{
+  if(epoch!==authEpoch||!checkExpiry())throw Error("登入已變更");
+  if(id){const s=savedSession();if(!s||s.id!==id||s.expires!==deadline){lockPage("登入已變更，請重新登入。",false);throw Error("登入已變更");}refreshToken=s.token;}
+  try{
+   const s=await requestAuth("refresh_token",{refresh_token:refreshToken});
+   if(epoch!==authEpoch||!checkExpiry())throw Error("登入已變更");
+   if(id){const saved=savedSession();if(!saved||saved.id!==id||saved.expires!==deadline){lockPage("登入已變更，請重新登入。",false);throw Error("登入已變更");}}
+   access=s.access_token;refreshToken=s.refresh_token;
+   if(id&&!saveRemembered()){removeSaved(id);rememberId=null;setNotice("此瀏覽器無法保存登入，關閉後需重新登入。");}
+  }catch(e){if(epoch===authEpoch&&e.invalid)lockPage(e.message);throw e;}
+ });
+ refreshing=task;try{return await task;}finally{if(refreshing===task)refreshing=null;}
 }
 async function api(action,args={},retried=false){
- if(!access)throw Error("請先登入");
- const r=await fetch(BASE+"/functions/v1/world-reader",{method:"POST",headers:{apikey:KEY,authorization:"Bearer "+access,"Content-Type":"application/json"},body:JSON.stringify({action,...args}),cache:"no-store"});
+ if(!checkExpiry()||!access)throw Error("請先登入");
+ const epoch=authEpoch,used=access;
+ const r=await fetch(BASE+"/functions/v1/world-reader",{method:"POST",headers:{apikey:KEY,authorization:"Bearer "+used,"Content-Type":"application/json"},body:JSON.stringify({action,...args}),cache:"no-store"});
+ if(epoch!==authEpoch||!checkExpiry())throw Error("登入已變更");
  if(r.status===401&&!retried&&refreshToken){
-  if(!refreshing)refreshing=auth("refresh_token",{refresh_token:refreshToken}).finally(()=>refreshing=null);
-  await refreshing;return api(action,args,true);
+  if(access===used)await refreshSession();
+  return api(action,args,true);
  }
+ if(r.status===401){lockPage("登入授權已失效，請重新登入。");throw Error("請重新登入");}
  const d=await r.json().catch(()=>({}));
+ if(epoch!==authEpoch||!checkExpiry())throw Error("登入已變更");
  if(!r.ok)throw Error(r.status===403?"此帳號沒有小世界的讀取權限。":r.status===404?"後端尚未部署（world-reader）。":d.error||"讀取失敗 ("+r.status+")");
  return d;
 }
@@ -157,8 +221,15 @@ async function openFile(f,c=null,index=0,anchor=""){
  }catch(e){if(g===generation&&seq===readerSerial&&dlg.open)$("doc").textContent=e.message;}
 }
 $("login-form").addEventListener("submit",async e=>{e.preventDefault();$("login-submit").disabled=true;$("login-error").textContent="";
- try{await auth("password",{email:$("email").value,password:$("password").value});$("password").value="";$("login").hidden=true;$("world").hidden=false;render();await load();}catch(err){$("login-error").textContent=err.message;}finally{$("login-submit").disabled=false;}});
-$("refresh").onclick=load;
-$("logout").onclick=()=>{generation++;readerSerial++;access=null;refreshToken=null;files=[];archive=[];archivePage=0;archiveClass="all";archiveError="";$("archive-list").replaceChildren();$("doc-nav").replaceChildren();view="home";$("world").hidden=true;$("login").hidden=false;$("reader").close();$("doc").replaceChildren();$("doc-path").textContent="";$("doc-category").textContent="";$("activity").replaceChildren();$("search").value="";setNotice("");render();};
+ try{
+  const s=await requestAuth("password",{email:$("email").value,password:$("password").value});
+  authEpoch++;access=s.access_token;refreshToken=s.refresh_token;deadline=Date.now()+SESSION_MS;rememberId=null;
+  removeSaved(null);
+  if($("remember-login").checked){rememberId=crypto.randomUUID();if(!saveRemembered()){rememberId=null;setNotice("此瀏覽器無法保存登入，關閉後需重新登入。");}}
+  $("password").value="";armExpiry();await showWorld();
+ }catch(err){$("login-error").textContent=err.message;}finally{$("login-submit").disabled=false;}});
+$("refresh").onclick=()=>{if(checkExpiry())return load();};
+$("logout").onclick=()=>{const token=access;lockPage();if(token)revoke(token);};
 $("search").oninput=()=>{archivePage=0;render();};$("all").onclick=()=>navigate("all");$("menu").onclick=()=>document.querySelector(".sidebar").classList.toggle("open");$("close-reader").onclick=()=>$("reader").close();$("reader").addEventListener("close",()=>{readerSerial++;$("doc").replaceChildren();$("doc-nav").replaceChildren();$("doc-path").textContent="";});$("reader").addEventListener("click",e=>{if(e.target===$("reader"))$("reader").close();});document.querySelector(".brand").onclick=e=>{e.preventDefault();navigate("home");};
 render();
+restoreRemembered();
